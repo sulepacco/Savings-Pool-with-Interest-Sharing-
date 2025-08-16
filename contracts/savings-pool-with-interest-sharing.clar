@@ -1,0 +1,353 @@
+(define-constant CONTRACT_OWNER tx-sender)
+(define-constant ERR_NOT_AUTHORIZED (err u100))
+(define-constant ERR_INSUFFICIENT_BALANCE (err u101))
+(define-constant ERR_POOL_NOT_ACTIVE (err u102))
+(define-constant ERR_INVALID_AMOUNT (err u103))
+(define-constant ERR_NO_DEPOSIT_FOUND (err u104))
+(define-constant ERR_WITHDRAWAL_TOO_EARLY (err u105))
+(define-constant ERR_POOL_ALREADY_EXISTS (err u106))
+(define-constant ERR_POOL_NOT_FOUND (err u107))
+(define-constant ERR_MINIMUM_DEPOSIT_NOT_MET (err u108))
+
+(define-constant MINIMUM_DEPOSIT u1000000)
+(define-constant INTEREST_RATE_BASIS_POINTS u500)
+(define-constant LOCK_PERIOD_BLOCKS u1440)
+
+(define-data-var next-pool-id uint u1)
+(define-data-var total-pools uint u0)
+
+(define-map pools 
+  uint 
+  {
+    creator: principal,
+    total-balance: uint,
+    total-participants: uint,
+    interest-balance: uint,
+    is-active: bool,
+    created-at-block: uint,
+    minimum-deposit: uint,
+    lock-period: uint
+  })
+
+(define-map participant-deposits 
+  {pool-id: uint, participant: principal}
+  {
+    amount: uint,
+    deposited-at-block: uint,
+    last-claim-block: uint
+  })
+
+(define-map pool-participants
+  {pool-id: uint, participant: principal}
+  bool)
+
+(define-read-only (get-pool-info (pool-id uint))
+  (map-get? pools pool-id))
+
+(define-read-only (get-participant-deposit (pool-id uint) (participant principal))
+  (map-get? participant-deposits {pool-id: pool-id, participant: participant}))
+
+(define-read-only (get-total-pools)
+  (var-get total-pools))
+
+(define-read-only (get-next-pool-id)
+  (var-get next-pool-id))
+
+(define-read-only (calculate-interest-share (pool-id uint) (participant principal))
+  (let (
+    (pool-data (unwrap! (get-pool-info pool-id) (err u0)))
+    (deposit-data (unwrap! (get-participant-deposit pool-id participant) (err u0)))
+    (total-balance (get total-balance pool-data))
+    (interest-balance (get interest-balance pool-data))
+    (participant-balance (get amount deposit-data))
+  )
+  (if (> total-balance u0)
+    (ok (/ (* interest-balance participant-balance) total-balance))
+    (ok u0))))
+
+(define-read-only (get-pool-participants-count (pool-id uint))
+  (match (get-pool-info pool-id)
+    pool-data (ok (get total-participants pool-data))
+    (err ERR_POOL_NOT_FOUND)))
+
+(define-read-only (is-participant (pool-id uint) (participant principal))
+  (default-to false (map-get? pool-participants {pool-id: pool-id, participant: participant})))
+
+(define-public (create-pool (minimum-deposit uint) (lock-period uint))
+  (let (
+    (pool-id (var-get next-pool-id))
+  )
+  (asserts! (>= minimum-deposit MINIMUM_DEPOSIT) ERR_INVALID_AMOUNT)
+  (asserts! (> lock-period u0) ERR_INVALID_AMOUNT)
+  
+  (map-set pools pool-id {
+    creator: tx-sender,
+    total-balance: u0,
+    total-participants: u0,
+    interest-balance: u0,
+    is-active: true,
+    created-at-block: stacks-block-height,
+    minimum-deposit: minimum-deposit,
+    lock-period: lock-period
+  })
+  
+  (var-set next-pool-id (+ pool-id u1))
+  (var-set total-pools (+ (var-get total-pools) u1))
+  
+  (ok pool-id)))
+
+(define-public (join-pool (pool-id uint) (amount uint))
+  (let (
+    (pool-data (unwrap! (get-pool-info pool-id) ERR_POOL_NOT_FOUND))
+    (existing-deposit (get-participant-deposit pool-id tx-sender))
+  )
+  (asserts! (get is-active pool-data) ERR_POOL_NOT_ACTIVE)
+  (asserts! (>= amount (get minimum-deposit pool-data)) ERR_MINIMUM_DEPOSIT_NOT_MET)
+  (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+  
+  (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+  
+  (match existing-deposit
+    current-deposit
+    (map-set participant-deposits 
+      {pool-id: pool-id, participant: tx-sender}
+      {
+        amount: (+ (get amount current-deposit) amount),
+        deposited-at-block: (get deposited-at-block current-deposit),
+        last-claim-block: (get last-claim-block current-deposit)
+      })
+    (begin
+      (map-set participant-deposits 
+        {pool-id: pool-id, participant: tx-sender}
+        {
+          amount: amount,
+          deposited-at-block: stacks-block-height,
+          last-claim-block: stacks-block-height
+        })
+      (map-set pool-participants {pool-id: pool-id, participant: tx-sender} true)
+      (map-set pools pool-id (merge pool-data {total-participants: (+ (get total-participants pool-data) u1)}))))
+  
+  (map-set pools pool-id (merge pool-data {total-balance: (+ (get total-balance pool-data) amount)}))
+  
+  (ok true)))
+
+(define-public (add-interest (pool-id uint) (interest-amount uint))
+  (let (
+    (pool-data (unwrap! (get-pool-info pool-id) ERR_POOL_NOT_FOUND))
+  )
+  (asserts! (or (is-eq tx-sender (get creator pool-data)) (is-eq tx-sender CONTRACT_OWNER)) ERR_NOT_AUTHORIZED)
+  (asserts! (get is-active pool-data) ERR_POOL_NOT_ACTIVE)
+  (asserts! (> interest-amount u0) ERR_INVALID_AMOUNT)
+  
+  (try! (stx-transfer? interest-amount tx-sender (as-contract tx-sender)))
+  
+  (map-set pools pool-id (merge pool-data {interest-balance: (+ (get interest-balance pool-data) interest-amount)}))
+  
+  (ok true)))
+
+(define-public (claim-interest (pool-id uint))
+  (let (
+    (pool-data (unwrap! (get-pool-info pool-id) ERR_POOL_NOT_FOUND))
+    (deposit-data (unwrap! (get-participant-deposit pool-id tx-sender) ERR_NO_DEPOSIT_FOUND))
+    (interest-share (unwrap! (calculate-interest-share pool-id tx-sender) ERR_INVALID_AMOUNT))
+  )
+  (asserts! (get is-active pool-data) ERR_POOL_NOT_ACTIVE)
+  (asserts! (> interest-share u0) ERR_INSUFFICIENT_BALANCE)
+  (asserts! (>= stacks-block-height (+ (get last-claim-block deposit-data) u144)) ERR_WITHDRAWAL_TOO_EARLY)
+  
+  (try! (as-contract (stx-transfer? interest-share tx-sender tx-sender)))
+  
+  (map-set participant-deposits 
+    {pool-id: pool-id, participant: tx-sender}
+    (merge deposit-data {last-claim-block: stacks-block-height}))
+  
+  (map-set pools pool-id (merge pool-data {interest-balance: (- (get interest-balance pool-data) interest-share)}))
+  
+  (ok interest-share)))
+
+(define-public (withdraw-deposit (pool-id uint))
+  (let (
+    (pool-data (unwrap! (get-pool-info pool-id) ERR_POOL_NOT_FOUND))
+    (deposit-data (unwrap! (get-participant-deposit pool-id tx-sender) ERR_NO_DEPOSIT_FOUND))
+    (deposit-amount (get amount deposit-data))
+    (lock-end-block (+ (get deposited-at-block deposit-data) (get lock-period pool-data)))
+  )
+  (asserts! (>= stacks-block-height lock-end-block) ERR_WITHDRAWAL_TOO_EARLY)
+  
+  (try! (as-contract (stx-transfer? deposit-amount tx-sender tx-sender)))
+  
+  (map-delete participant-deposits {pool-id: pool-id, participant: tx-sender})
+  (map-delete pool-participants {pool-id: pool-id, participant: tx-sender})
+  
+  (map-set pools pool-id (merge pool-data {
+    total-balance: (- (get total-balance pool-data) deposit-amount),
+    total-participants: (- (get total-participants pool-data) u1)
+  }))
+  
+  (ok deposit-amount)))
+
+(define-public (emergency-withdraw (pool-id uint))
+  (let (
+    (pool-data (unwrap! (get-pool-info pool-id) ERR_POOL_NOT_FOUND))
+    (deposit-data (unwrap! (get-participant-deposit pool-id tx-sender) ERR_NO_DEPOSIT_FOUND))
+    (deposit-amount (get amount deposit-data))
+    (penalty-amount (/ (* deposit-amount u10) u100))
+    (withdrawal-amount (- deposit-amount penalty-amount))
+  )
+  (asserts! (get is-active pool-data) ERR_POOL_NOT_ACTIVE)
+  
+  (try! (as-contract (stx-transfer? withdrawal-amount tx-sender tx-sender)))
+  
+  (map-delete participant-deposits {pool-id: pool-id, participant: tx-sender})
+  (map-delete pool-participants {pool-id: pool-id, participant: tx-sender})
+  
+  (map-set pools pool-id (merge pool-data {
+    total-balance: (- (get total-balance pool-data) deposit-amount),
+    total-participants: (- (get total-participants pool-data) u1),
+    interest-balance: (+ (get interest-balance pool-data) penalty-amount)
+  }))
+  
+  (ok withdrawal-amount)))
+
+(define-public (close-pool (pool-id uint))
+  (let (
+    (pool-data (unwrap! (get-pool-info pool-id) ERR_POOL_NOT_FOUND))
+  )
+  (asserts! (is-eq tx-sender (get creator pool-data)) ERR_NOT_AUTHORIZED)
+  (asserts! (get is-active pool-data) ERR_POOL_NOT_ACTIVE)
+  (asserts! (is-eq (get total-participants pool-data) u0) ERR_INVALID_AMOUNT)
+  
+  (map-set pools pool-id (merge pool-data {is-active: false}))
+  
+  (if (> (get interest-balance pool-data) u0)
+    (try! (as-contract (stx-transfer? (get interest-balance pool-data) tx-sender (get creator pool-data))))
+    true)
+  
+  (ok true)))
+
+(define-public (distribute-yield (pool-id uint))
+  (let (
+    (pool-data (unwrap! (get-pool-info pool-id) ERR_POOL_NOT_FOUND))
+    (total-balance (get total-balance pool-data))
+    (yield-amount (/ (* total-balance INTEREST_RATE_BASIS_POINTS) u10000))
+  )
+  (asserts! (or (is-eq tx-sender (get creator pool-data)) (is-eq tx-sender CONTRACT_OWNER)) ERR_NOT_AUTHORIZED)
+  (asserts! (get is-active pool-data) ERR_POOL_NOT_ACTIVE)
+  (asserts! (> total-balance u0) ERR_INVALID_AMOUNT)
+  
+  (try! (stx-transfer? yield-amount tx-sender (as-contract tx-sender)))
+  
+  (map-set pools pool-id (merge pool-data {interest-balance: (+ (get interest-balance pool-data) yield-amount)}))
+  
+  (ok yield-amount)))
+
+(define-read-only (get-participant-total-value (pool-id uint) (participant principal))
+  (match (get-participant-deposit pool-id participant)
+    deposit-data 
+    (match (calculate-interest-share pool-id participant)
+      interest-share (ok (+ (get amount deposit-data) interest-share))
+      error-val (err u0))
+    (err u0)))
+
+(define-read-only (get-pool-apy (pool-id uint))
+  (match (get-pool-info pool-id)
+    pool-data 
+    (let (
+      (total-balance (get total-balance pool-data))
+      (interest-balance (get interest-balance pool-data))
+      (blocks-since-creation (- stacks-block-height (get created-at-block pool-data)))
+    )
+    (if (and (> total-balance u0) (> blocks-since-creation u0))
+      (ok (/ (* (* interest-balance u52560) u10000) (* total-balance blocks-since-creation)))
+      (ok u0)))
+    (err ERR_POOL_NOT_FOUND)))
+
+(define-read-only (get-contract-balance)
+  (stx-get-balance (as-contract tx-sender)))
+
+(define-read-only (get-time-until-unlock (pool-id uint) (participant principal))
+  (match (get-participant-deposit pool-id participant)
+    deposit-data
+    (match (get-pool-info pool-id)
+      pool-data
+      (let (
+        (unlock-block (+ (get deposited-at-block deposit-data) (get lock-period pool-data)))
+      )
+      (if (>= stacks-block-height unlock-block)
+        (ok u0)
+        (ok (- unlock-block stacks-block-height))))
+      (err ERR_POOL_NOT_FOUND))
+    (err ERR_NO_DEPOSIT_FOUND)))
+
+(define-public (update-pool-status (pool-id uint) (active bool))
+  (let (
+    (pool-data (unwrap! (get-pool-info pool-id) ERR_POOL_NOT_FOUND))
+  )
+  (asserts! (is-eq tx-sender (get creator pool-data)) ERR_NOT_AUTHORIZED)
+  
+  (map-set pools pool-id (merge pool-data {is-active: active}))
+  
+  (ok true)))
+
+(define-read-only (get-pools-by-creator (creator principal))
+  (ok (filter is-creator-pool (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10))))
+
+(define-private (is-creator-pool (pool-id uint))
+  (match (get-pool-info pool-id)
+    pool-data (is-eq (get creator pool-data) tx-sender)
+    false))
+
+(define-read-only (get-participant-pools (participant principal))
+  (ok (filter is-participant-pool (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10))))
+
+(define-private (is-participant-pool (pool-id uint))
+  (is-participant pool-id tx-sender))
+
+(define-public (batch-claim-interest (pool-ids (list 10 uint)))
+  (let (
+    (results (map claim-interest-internal pool-ids))
+  )
+  (ok results)))
+
+(define-private (claim-interest-internal (pool-id uint))
+  (match (claim-interest pool-id)
+    success success
+    error u0))
+
+(define-read-only (get-pool-statistics (pool-id uint))
+  (match (get-pool-info pool-id)
+    pool-data
+    (ok {
+      total-balance: (get total-balance pool-data),
+      total-participants: (get total-participants pool-data),
+      interest-balance: (get interest-balance pool-data),
+      pool-age-blocks: (- stacks-block-height (get created-at-block pool-data)),
+      average-deposit: (if (> (get total-participants pool-data) u0)
+        (/ (get total-balance pool-data) (get total-participants pool-data))
+        u0)
+    })
+    (err ERR_POOL_NOT_FOUND)))
+
+(define-public (compound-interest (pool-id uint))
+  (let (
+    (interest-earned (unwrap! (calculate-interest-share pool-id tx-sender) ERR_INVALID_AMOUNT))
+    (pool-data (unwrap! (get-pool-info pool-id) ERR_POOL_NOT_FOUND))
+    (deposit-data (unwrap! (get-participant-deposit pool-id tx-sender) ERR_NO_DEPOSIT_FOUND))
+  )
+  (asserts! (get is-active pool-data) ERR_POOL_NOT_ACTIVE)
+  (asserts! (> interest-earned u0) ERR_INSUFFICIENT_BALANCE)
+  (asserts! (>= stacks-block-height (+ (get last-claim-block deposit-data) u144)) ERR_WITHDRAWAL_TOO_EARLY)
+  
+  (map-set participant-deposits 
+    {pool-id: pool-id, participant: tx-sender}
+    (merge deposit-data {
+      amount: (+ (get amount deposit-data) interest-earned),
+      last-claim-block: stacks-block-height
+    }))
+  
+  (map-set pools pool-id (merge pool-data {
+    total-balance: (+ (get total-balance pool-data) interest-earned),
+    interest-balance: (- (get interest-balance pool-data) interest-earned)
+  }))
+  
+  (ok interest-earned)))
