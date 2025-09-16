@@ -8,6 +8,8 @@
 (define-constant ERR_POOL_ALREADY_EXISTS (err u106))
 (define-constant ERR_POOL_NOT_FOUND (err u107))
 (define-constant ERR_MINIMUM_DEPOSIT_NOT_MET (err u108))
+(define-constant ERR_AUTO_COMPOUND_NOT_ENABLED (err u109))
+(define-constant ERR_COMPOUND_TOO_EARLY (err u110))
 
 (define-constant MINIMUM_DEPOSIT u1000000)
 (define-constant INTEREST_RATE_BASIS_POINTS u500)
@@ -40,6 +42,15 @@
 (define-map pool-participants
   {pool-id: uint, participant: principal}
   bool)
+
+(define-map auto-compound-settings
+  {pool-id: uint, participant: principal}
+  {
+    enabled: bool,
+    interval-blocks: uint,
+    last-compound-block: uint,
+    total-compounds: uint
+  })
 
 (define-read-only (get-pool-info (pool-id uint))
   (map-get? pools pool-id))
@@ -351,3 +362,155 @@
   }))
   
   (ok interest-earned)))
+
+(define-read-only (get-auto-compound-settings (pool-id uint) (participant principal))
+  (map-get? auto-compound-settings {pool-id: pool-id, participant: participant}))
+
+(define-read-only (is-compound-ready (pool-id uint) (participant principal))
+  (match (get-auto-compound-settings pool-id participant)
+    settings
+    (let (
+      (next-compound-block (+ (get last-compound-block settings) (get interval-blocks settings)))
+    )
+    (and (get enabled settings) (>= stacks-block-height next-compound-block)))
+    false))
+
+(define-public (enable-auto-compound (pool-id uint) (interval-blocks uint))
+  (let (
+    (pool-data (unwrap! (get-pool-info pool-id) ERR_POOL_NOT_FOUND))
+    (deposit-data (unwrap! (get-participant-deposit pool-id tx-sender) ERR_NO_DEPOSIT_FOUND))
+  )
+  (asserts! (get is-active pool-data) ERR_POOL_NOT_ACTIVE)
+  (asserts! (>= interval-blocks u144) ERR_INVALID_AMOUNT)
+  
+  (map-set auto-compound-settings 
+    {pool-id: pool-id, participant: tx-sender}
+    {
+      enabled: true,
+      interval-blocks: interval-blocks,
+      last-compound-block: stacks-block-height,
+      total-compounds: u0
+    })
+  
+  (ok true)))
+
+(define-public (disable-auto-compound (pool-id uint))
+  (let (
+    (settings (unwrap! (get-auto-compound-settings pool-id tx-sender) ERR_AUTO_COMPOUND_NOT_ENABLED))
+  )
+  (map-set auto-compound-settings 
+    {pool-id: pool-id, participant: tx-sender}
+    (merge settings {enabled: false}))
+  
+  (ok true)))
+
+(define-public (execute-auto-compound (pool-id uint) (participant principal))
+  (let (
+    (settings (unwrap! (get-auto-compound-settings pool-id participant) ERR_AUTO_COMPOUND_NOT_ENABLED))
+    (pool-data (unwrap! (get-pool-info pool-id) ERR_POOL_NOT_FOUND))
+    (deposit-data (unwrap! (get-participant-deposit pool-id participant) ERR_NO_DEPOSIT_FOUND))
+    (interest-earned (unwrap! (calculate-interest-share pool-id participant) ERR_INVALID_AMOUNT))
+    (next-compound-block (+ (get last-compound-block settings) (get interval-blocks settings)))
+  )
+  (asserts! (get enabled settings) ERR_AUTO_COMPOUND_NOT_ENABLED)
+  (asserts! (get is-active pool-data) ERR_POOL_NOT_ACTIVE)
+  (asserts! (>= stacks-block-height next-compound-block) ERR_COMPOUND_TOO_EARLY)
+  (asserts! (> interest-earned u0) ERR_INSUFFICIENT_BALANCE)
+  (asserts! (>= stacks-block-height (+ (get last-claim-block deposit-data) u144)) ERR_WITHDRAWAL_TOO_EARLY)
+  
+  (map-set participant-deposits 
+    {pool-id: pool-id, participant: participant}
+    (merge deposit-data {
+      amount: (+ (get amount deposit-data) interest-earned),
+      last-claim-block: stacks-block-height
+    }))
+  
+  (map-set pools pool-id (merge pool-data {
+    total-balance: (+ (get total-balance pool-data) interest-earned),
+    interest-balance: (- (get interest-balance pool-data) interest-earned)
+  }))
+  
+  (map-set auto-compound-settings 
+    {pool-id: pool-id, participant: participant}
+    (merge settings {
+      last-compound-block: stacks-block-height,
+      total-compounds: (+ (get total-compounds settings) u1)
+    }))
+  
+  (ok interest-earned)))
+
+(define-public (batch-auto-compound (participants (list 20 {pool-id: uint, participant: principal})))
+  (let (
+    (results (map execute-auto-compound-internal participants))
+  )
+  (ok results)))
+
+(define-private (execute-auto-compound-internal (participant-data {pool-id: uint, participant: principal}))
+  (match (execute-auto-compound (get pool-id participant-data) (get participant participant-data))
+    success success
+    error u0))
+
+(define-read-only (get-compound-projection (pool-id uint) (participant principal) (periods uint))
+  (let (
+    (deposit-data-opt (get-participant-deposit pool-id participant))
+    (interest-result (calculate-interest-share pool-id participant))
+  )
+  (if (and (is-some deposit-data-opt) (is-ok interest-result))
+    (let (
+      (deposit-data (unwrap-panic deposit-data-opt))
+      (current-interest (unwrap-panic interest-result))
+      (current-balance (get amount deposit-data))
+      (compound-growth (fold calculate-compound-growth 
+        (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12) 
+        {balance: current-balance, interest: current-interest, remaining: periods}))
+    )
+    (ok (get balance compound-growth)))
+    (err u0))))
+
+(define-private (calculate-compound-growth (iteration uint) (data {balance: uint, interest: uint, remaining: uint}))
+  (if (> (get remaining data) u0)
+    {
+      balance: (+ (get balance data) (get interest data)),
+      interest: (get interest data),
+      remaining: (- (get remaining data) u1)
+    }
+    data))
+
+(define-read-only (get-auto-compound-stats (pool-id uint) (participant principal))
+  (match (get-auto-compound-settings pool-id participant)
+    settings
+    (let (
+      (next-compound-block (+ (get last-compound-block settings) (get interval-blocks settings)))
+      (blocks-until-next (if (>= stacks-block-height next-compound-block) u0 (- next-compound-block stacks-block-height)))
+    )
+    (ok {
+      enabled: (get enabled settings),
+      interval-blocks: (get interval-blocks settings),
+      total-compounds: (get total-compounds settings),
+      last-compound-block: (get last-compound-block settings),
+      next-compound-block: next-compound-block,
+      blocks-until-next: blocks-until-next,
+      is-ready: (is-compound-ready pool-id participant)
+    }))
+    (err ERR_AUTO_COMPOUND_NOT_ENABLED)))
+
+(define-public (update-compound-interval (pool-id uint) (new-interval uint))
+  (let (
+    (settings (unwrap! (get-auto-compound-settings pool-id tx-sender) ERR_AUTO_COMPOUND_NOT_ENABLED))
+  )
+  (asserts! (>= new-interval u144) ERR_INVALID_AMOUNT)
+  
+  (map-set auto-compound-settings 
+    {pool-id: pool-id, participant: tx-sender}
+    (merge settings {interval-blocks: new-interval}))
+  
+  (ok true)))
+
+(define-read-only (get-participants-ready-for-compound (pool-id uint))
+  (ok (filter is-ready-for-compound-filter 
+    (list 
+      {pool-id: pool-id, participant: tx-sender}
+    ))))
+
+(define-private (is-ready-for-compound-filter (participant-data {pool-id: uint, participant: principal}))
+  (is-compound-ready (get pool-id participant-data) (get participant participant-data)))
