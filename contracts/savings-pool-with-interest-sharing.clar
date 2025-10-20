@@ -10,6 +10,8 @@
 (define-constant ERR_MINIMUM_DEPOSIT_NOT_MET (err u108))
 (define-constant ERR_AUTO_COMPOUND_NOT_ENABLED (err u109))
 (define-constant ERR_COMPOUND_TOO_EARLY (err u110))
+(define-constant ERR_TIER_NOT_FOUND (err u111))
+(define-constant ERR_INVALID_TIER_CONFIG (err u112))
 
 (define-constant MINIMUM_DEPOSIT u1000000)
 (define-constant INTEREST_RATE_BASIS_POINTS u500)
@@ -51,6 +53,18 @@
     last-compound-block: uint,
     total-compounds: uint
   })
+
+(define-map tier-configurations
+  {pool-id: uint, tier-level: uint}
+  {
+    min-deposit: uint,
+    fee-percentage: uint,
+    interest-multiplier: uint
+  })
+
+(define-map participant-tiers
+  {pool-id: uint, participant: principal}
+  uint)
 
 (define-read-only (get-pool-info (pool-id uint))
   (map-get? pools pool-id))
@@ -507,10 +521,106 @@
   (ok true)))
 
 (define-read-only (get-participants-ready-for-compound (pool-id uint))
-  (ok (filter is-ready-for-compound-filter 
-    (list 
+  (ok (filter is-ready-for-compound-filter
+    (list
       {pool-id: pool-id, participant: tx-sender}
     ))))
 
 (define-private (is-ready-for-compound-filter (participant-data {pool-id: uint, participant: principal}))
   (is-compound-ready (get pool-id participant-data) (get participant participant-data)))
+
+(define-read-only (get-tier-configuration (pool-id uint) (tier-level uint))
+  (map-get? tier-configurations {pool-id: pool-id, tier-level: tier-level}))
+
+(define-read-only (get-participant-tier (pool-id uint) (participant principal))
+  (default-to u0 (map-get? participant-tiers {pool-id: pool-id, participant: participant})))
+
+(define-read-only (calculate-tier-from-deposit (pool-id uint) (deposit-amount uint))
+  (let (
+    (tier-4 (get-tier-configuration pool-id u4))
+    (tier-3 (get-tier-configuration pool-id u3))
+    (tier-2 (get-tier-configuration pool-id u2))
+    (tier-1 (get-tier-configuration pool-id u1))
+  )
+  (if (is-some tier-4)
+    (if (>= deposit-amount (get min-deposit (unwrap-panic tier-4)))
+      (ok u4)
+      (if (is-some tier-3)
+        (if (>= deposit-amount (get min-deposit (unwrap-panic tier-3)))
+          (ok u3)
+          (if (is-some tier-2)
+            (if (>= deposit-amount (get min-deposit (unwrap-panic tier-2)))
+              (ok u2)
+              (if (is-some tier-1)
+                (if (>= deposit-amount (get min-deposit (unwrap-panic tier-1)))
+                  (ok u1)
+                  (ok u0))
+                (ok u0)))
+            (ok u0)))
+        (ok u0)))
+    (ok u0))))
+
+(define-read-only (get-tier-fee (pool-id uint) (tier-level uint))
+  (match (get-tier-configuration pool-id tier-level)
+    tier-data (ok (get fee-percentage tier-data))
+    (err ERR_TIER_NOT_FOUND)))
+
+(define-read-only (get-tier-interest-multiplier (pool-id uint) (tier-level uint))
+  (match (get-tier-configuration pool-id tier-level)
+    tier-data (ok (get interest-multiplier tier-data))
+    (err ERR_TIER_NOT_FOUND)))
+
+(define-public (configure-tier (pool-id uint) (tier-level uint) (min-deposit uint) (fee-percentage uint) (interest-multiplier uint))
+  (let (
+    (pool-data (unwrap! (get-pool-info pool-id) ERR_POOL_NOT_FOUND))
+  )
+  (asserts! (is-eq tx-sender (get creator pool-data)) ERR_NOT_AUTHORIZED)
+  (asserts! (and (>= tier-level u1) (<= tier-level u4)) ERR_INVALID_TIER_CONFIG)
+  (asserts! (and (>= fee-percentage u0) (<= fee-percentage u100)) ERR_INVALID_TIER_CONFIG)
+  (asserts! (and (>= interest-multiplier u100) (<= interest-multiplier u500)) ERR_INVALID_TIER_CONFIG)
+
+  (map-set tier-configurations
+    {pool-id: pool-id, tier-level: tier-level}
+    {
+      min-deposit: min-deposit,
+      fee-percentage: fee-percentage,
+      interest-multiplier: interest-multiplier
+    })
+
+  (ok true)))
+
+(define-public (update-participant-tier (pool-id uint) (participant principal))
+  (let (
+    (deposit-data (unwrap! (get-participant-deposit pool-id participant) ERR_NO_DEPOSIT_FOUND))
+    (deposit-amount (get amount deposit-data))
+    (new-tier (unwrap! (calculate-tier-from-deposit pool-id deposit-amount) ERR_INVALID_TIER_CONFIG))
+  )
+  (map-set participant-tiers
+    {pool-id: pool-id, participant: participant}
+    new-tier)
+
+  (ok new-tier)))
+
+(define-public (apply-tier-fee (pool-id uint) (participant principal))
+  (let (
+    (pool-data (unwrap! (get-pool-info pool-id) ERR_POOL_NOT_FOUND))
+    (deposit-data (unwrap! (get-participant-deposit pool-id participant) ERR_NO_DEPOSIT_FOUND))
+    (tier-level (get-participant-tier pool-id participant))
+    (tier-config (unwrap! (get-tier-configuration pool-id tier-level) ERR_TIER_NOT_FOUND))
+    (fee-percentage (get fee-percentage tier-config))
+    (deposit-amount (get amount deposit-data))
+    (fee-amount (/ (* deposit-amount fee-percentage) u100))
+  )
+  (asserts! (is-eq tx-sender (get creator pool-data)) ERR_NOT_AUTHORIZED)
+  (asserts! (> fee-amount u0) ERR_INVALID_AMOUNT)
+
+  (map-set participant-deposits
+    {pool-id: pool-id, participant: participant}
+    (merge deposit-data {amount: (- deposit-amount fee-amount)}))
+
+  (map-set pools pool-id (merge pool-data {
+    total-balance: (- (get total-balance pool-data) fee-amount),
+    interest-balance: (+ (get interest-balance pool-data) fee-amount)
+  }))
+
+  (ok fee-amount)))
