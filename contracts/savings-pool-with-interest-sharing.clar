@@ -624,3 +624,40 @@
   }))
 
   (ok fee-amount)))
+
+(define-map claim-delegations
+  {pool-id: uint, participant: principal, delegate: principal}
+  bool)
+
+(define-read-only (is-authorized-claim-delegate (pool-id uint) (participant principal) (delegate principal))
+  (default-to false (map-get? claim-delegations {pool-id: pool-id, participant: participant, delegate: delegate})))
+
+(define-public (authorize-claim-delegate (pool-id uint) (delegate principal))
+  (let (
+    (deposit-data (unwrap! (get-participant-deposit pool-id tx-sender) ERR_NO_DEPOSIT_FOUND))
+  )
+  (map-set claim-delegations {pool-id: pool-id, participant: tx-sender, delegate: delegate} true)
+  (ok true)))
+
+(define-public (revoke-claim-delegate (pool-id uint) (delegate principal))
+  (let (
+    (deposit-data (unwrap! (get-participant-deposit pool-id tx-sender) ERR_NO_DEPOSIT_FOUND))
+  )
+  (map-delete claim-delegations {pool-id: pool-id, participant: tx-sender, delegate: delegate})
+  (ok true)))
+
+(define-public (claim-interest-for (pool-id uint) (participant principal))
+  (let (
+    (pool-data (unwrap! (get-pool-info pool-id) ERR_POOL_NOT_FOUND))
+    (deposit-data (unwrap! (get-participant-deposit pool-id participant) ERR_NO_DEPOSIT_FOUND))
+    (is-auth (is-authorized-claim-delegate pool-id participant tx-sender))
+    (interest-share (unwrap! (calculate-interest-share pool-id participant) ERR_INVALID_AMOUNT))
+  )
+  (asserts! is-auth ERR_NOT_AUTHORIZED)
+  (asserts! (get is-active pool-data) ERR_POOL_NOT_ACTIVE)
+  (asserts! (> interest-share u0) ERR_INSUFFICIENT_BALANCE)
+  (asserts! (>= stacks-block-height (+ (get last-claim-block deposit-data) u144)) ERR_WITHDRAWAL_TOO_EARLY)
+  (try! (as-contract (stx-transfer? interest-share (as-contract tx-sender) participant)))
+  (map-set participant-deposits {pool-id: pool-id, participant: participant} (merge deposit-data {last-claim-block: stacks-block-height}))
+  (map-set pools pool-id (merge pool-data {interest-balance: (- (get interest-balance pool-data) interest-share)}))
+  (ok interest-share)))
