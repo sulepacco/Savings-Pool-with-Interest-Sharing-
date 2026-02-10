@@ -12,6 +12,7 @@
 (define-constant ERR_COMPOUND_TOO_EARLY (err u110))
 (define-constant ERR_TIER_NOT_FOUND (err u111))
 (define-constant ERR_INVALID_TIER_CONFIG (err u112))
+(define-constant ERR_RECIPIENT_HAS_DEPOSIT (err u113))
 (define-constant ERR_SAME_OWNER (err u113))
 
 (define-constant MINIMUM_DEPOSIT u1000000)
@@ -663,13 +664,26 @@
   (map-set pools pool-id (merge pool-data {interest-balance: (- (get interest-balance pool-data) interest-share)}))
   (ok interest-share)))
 
-(define-public (transfer-pool-ownership (pool-id uint) (new-owner principal))
+(define-public (transfer-position (pool-id uint) (recipient principal))
   (let (
     (pool-data (unwrap! (get-pool-info pool-id) ERR_POOL_NOT_FOUND))
+    (sender-deposit (unwrap! (get-participant-deposit pool-id tx-sender) ERR_NO_DEPOSIT_FOUND))
+    (sender-tier (get-participant-tier pool-id tx-sender))
   )
-  (asserts! (is-eq tx-sender (get creator pool-data)) ERR_NOT_AUTHORIZED)
-  (asserts! (not (is-eq tx-sender new-owner)) ERR_SAME_OWNER)
+  (asserts! (is-none (get-participant-deposit pool-id recipient)) ERR_RECIPIENT_HAS_DEPOSIT)
+  (asserts! (not (is-eq tx-sender recipient)) ERR_INVALID_AMOUNT)
   
-  (map-set pools pool-id (merge pool-data {creator: new-owner}))
+  (map-set participant-deposits {pool-id: pool-id, participant: recipient} sender-deposit)
+  (map-delete participant-deposits {pool-id: pool-id, participant: tx-sender})
+  
+  (map-set pool-participants {pool-id: pool-id, participant: recipient} true)
+  (map-delete pool-participants {pool-id: pool-id, participant: tx-sender})
+  
+  (if (> sender-tier u0)
+    (map-set participant-tiers {pool-id: pool-id, participant: recipient} sender-tier)
+    (map-delete participant-tiers {pool-id: pool-id, participant: recipient}))
+  (map-delete participant-tiers {pool-id: pool-id, participant: tx-sender})
+  
+  (map-delete auto-compound-settings {pool-id: pool-id, participant: tx-sender})
   
   (ok true)))
